@@ -11,7 +11,6 @@ import (
 
 type framesToRetransmit struct {
 	crypto []*wire.CryptoFrame
-	other  []wire.Frame
 }
 
 type retransmissionQueue struct {
@@ -27,57 +26,40 @@ func newRetransmissionQueue() *retransmissionQueue {
 	}
 }
 
-func (q *retransmissionQueue) addInitial(f wire.Frame) {
+func (q *retransmissionQueue) addInitial(f *wire.CryptoFrame) {
 	if q.initial == nil {
 		return
 	}
-	if cf, ok := f.(*wire.CryptoFrame); ok {
-		q.initial.crypto = append(q.initial.crypto, cf)
-		return
-	}
-	q.initial.other = append(q.initial.other, f)
+	q.initial.crypto = append(q.initial.crypto, f)
 }
 
-func (q *retransmissionQueue) addHandshake(f wire.Frame) {
+func (q *retransmissionQueue) addHandshake(f *wire.CryptoFrame) {
 	if q.handshake == nil {
 		return
 	}
-	if cf, ok := f.(*wire.CryptoFrame); ok {
-		q.handshake.crypto = append(q.handshake.crypto, cf)
-		return
-	}
-	q.handshake.other = append(q.handshake.other, f)
+	q.handshake.crypto = append(q.handshake.crypto, f)
 }
 
-func (q *retransmissionQueue) addAppData(f wire.Frame) {
-	switch f := f.(type) {
-	case *wire.StreamFrame:
-		panic("STREAM frames are handled with their respective streams.")
-	case *wire.CryptoFrame:
-		q.appData.crypto = append(q.appData.crypto, f)
-	default:
-		q.appData.other = append(q.appData.other, f)
-	}
+func (q *retransmissionQueue) addAppData(f *wire.CryptoFrame) {
+	q.appData.crypto = append(q.appData.crypto, f)
 }
 
 func (q *retransmissionQueue) HasData(encLevel protocol.EncryptionLevel) bool {
-	//nolint:exhaustive // 0-RTT data is retransmitted in 1-RTT packets.
+	//nolint:exhaustive // 0-RTT packets don't carry CRYPTO frames.
 	switch encLevel {
 	case protocol.EncryptionInitial:
-		return q.initial != nil &&
-			(len(q.initial.crypto) > 0 || len(q.initial.other) > 0)
+		return q.initial != nil && len(q.initial.crypto) > 0
 	case protocol.EncryptionHandshake:
-		return q.handshake != nil &&
-			(len(q.handshake.crypto) > 0 || len(q.handshake.other) > 0)
+		return q.handshake != nil && len(q.handshake.crypto) > 0
 	case protocol.Encryption1RTT:
-		return len(q.appData.crypto) > 0 || len(q.appData.other) > 0
+		return len(q.appData.crypto) > 0
 	}
 	return false
 }
 
 func (q *retransmissionQueue) GetFrame(encLevel protocol.EncryptionLevel, maxLen protocol.ByteCount, v protocol.Version) wire.Frame {
 	var r *framesToRetransmit
-	//nolint:exhaustive // 0-RTT data is retransmitted in 1-RTT packets.
+	//nolint:exhaustive // 0-RTT packets don't carry CRYPTO frames.
 	switch encLevel {
 	case protocol.EncryptionInitial:
 		r = q.initial
@@ -101,15 +83,7 @@ func (q *retransmissionQueue) GetFrame(encLevel protocol.EncryptionLevel, maxLen
 			return newFrame
 		}
 	}
-	if len(r.other) == 0 {
-		return nil
-	}
-	f := r.other[0]
-	if f.Length(v) > maxLen {
-		return nil
-	}
-	r.other = r.other[1:]
-	return f
+	return nil
 }
 
 func (q *retransmissionQueue) DropPackets(encLevel protocol.EncryptionLevel) {
@@ -140,19 +114,19 @@ type retransmissionQueueInitialAckHandler retransmissionQueue
 
 func (q *retransmissionQueueInitialAckHandler) OnAcked(wire.Frame) {}
 func (q *retransmissionQueueInitialAckHandler) OnLost(f wire.Frame) {
-	(*retransmissionQueue)(q).addInitial(f)
+	(*retransmissionQueue)(q).addInitial(f.(*wire.CryptoFrame))
 }
 
 type retransmissionQueueHandshakeAckHandler retransmissionQueue
 
 func (q *retransmissionQueueHandshakeAckHandler) OnAcked(wire.Frame) {}
 func (q *retransmissionQueueHandshakeAckHandler) OnLost(f wire.Frame) {
-	(*retransmissionQueue)(q).addHandshake(f)
+	(*retransmissionQueue)(q).addHandshake(f.(*wire.CryptoFrame))
 }
 
 type retransmissionQueueAppDataAckHandler retransmissionQueue
 
 func (q *retransmissionQueueAppDataAckHandler) OnAcked(wire.Frame) {}
 func (q *retransmissionQueueAppDataAckHandler) OnLost(f wire.Frame) {
-	(*retransmissionQueue)(q).addAppData(f)
+	(*retransmissionQueue)(q).addAppData(f.(*wire.CryptoFrame))
 }

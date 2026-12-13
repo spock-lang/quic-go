@@ -465,6 +465,7 @@ func (f *framer) AppendControlFrames(
 	if f.pingQueued {
 		frame := &wire.PingFrame{}
 		if frameLen := frame.Length(v); length+frameLen <= maxLen {
+			// Lost PING frames don't need to be repaired (RFC 9000, Section 13.3).
 			frames = append(frames, ackhandler.Frame{Frame: frame})
 			length += frameLen
 			f.pingQueued = false
