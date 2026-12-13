@@ -24,6 +24,10 @@ const maxStreamControlFrameSize = 25
 // The largest RETIRE_CONNECTION_ID frame: the frame type and an 8-byte sequence number.
 const maxRetireConnectionIDFrameSize = 9
 
+// The largest NEW_CONNECTION_ID frame: the frame type, two 8-byte sequence numbers,
+// a 20-byte connection ID with its length, and the stateless reset token.
+const maxNewConnectionIDFrameSize = 1 + 8 + 8 + 1 + protocol.MaxConnIDLen + 16
+
 // sendState says what a stream can send after popping a STREAM frame.
 type sendState uint8
 
@@ -87,6 +91,7 @@ type framer struct {
 	pathResponses      []*wire.PathResponseFrame
 	connFlowController *connectionFlowController
 	connIDManager      *connIDManager
+	connIDGenerator    *connIDGenerator
 
 	maxStreamsUni      protocol.StreamNum  // the latest MAX_STREAMS limit
 	maxStreamsBidi     protocol.StreamNum  // the latest MAX_STREAMS limit
@@ -106,7 +111,7 @@ type framer struct {
 	queuedTooManyControlFrames bool
 }
 
-func newFramer(connFlowController *connectionFlowController, connIDManager *connIDManager) *framer {
+func newFramer(connFlowController *connectionFlowController, connIDManager *connIDManager, connIDGenerator *connIDGenerator) *framer {
 	return &framer{
 		activeStreams:            make(map[protocol.StreamID]queuedStream),
 		retransmissionStreams:    make(map[protocol.StreamID]streamFrameGetter),
@@ -114,6 +119,7 @@ func newFramer(connFlowController *connectionFlowController, connIDManager *conn
 		streamsWithControlFrames: make(map[protocol.StreamID]streamControlFrameGetter),
 		connFlowController:       connFlowController,
 		connIDManager:            connIDManager,
+		connIDGenerator:          connIDGenerator,
 	}
 }
 
@@ -124,7 +130,7 @@ func (f *framer) HasData() bool {
 		f.streamsBlockedUniQueued || f.streamsBlockedBidiQueued || f.newTokenQueued
 	f.controlFrameMutex.Unlock()
 
-	if hasControlFrames || f.connIDManager.HasRetireConnectionIDFrame() {
+	if hasControlFrames || f.connIDManager.HasRetireConnectionIDFrame() || f.connIDGenerator.HasNewConnectionIDFrame() {
 		return true
 	}
 
@@ -407,6 +413,14 @@ func (f *framer) AppendControlFrames(
 	}
 	for maxLen-length >= maxRetireConnectionIDFrameSize {
 		frame, ok := f.connIDManager.GetRetireConnectionIDFrame()
+		if !ok {
+			break
+		}
+		frames = append(frames, frame)
+		length += frame.Frame.Length(v)
+	}
+	for maxLen-length >= maxNewConnectionIDFrameSize {
+		frame, ok := f.connIDGenerator.GetNewConnectionIDFrame()
 		if !ok {
 			break
 		}
