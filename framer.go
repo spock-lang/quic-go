@@ -107,6 +107,7 @@ type framer struct {
 	streamsBlockedUniQueued  bool // a STREAMS_BLOCKED frame needs to be sent
 	streamsBlockedBidiQueued bool // a STREAMS_BLOCKED frame needs to be sent
 	newTokenQueued           bool // a NEW_TOKEN frame needs to be sent
+	handshakeDoneQueued      bool // a HANDSHAKE_DONE frame needs to be sent
 
 	queuedTooManyControlFrames bool
 }
@@ -127,7 +128,7 @@ func (f *framer) HasData() bool {
 	f.controlFrameMutex.Lock()
 	hasControlFrames := len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0 ||
 		f.maxStreamsUniQueued || f.maxStreamsBidiQueued || f.maxDataQueued || f.dataBlockedQueued ||
-		f.streamsBlockedUniQueued || f.streamsBlockedBidiQueued || f.newTokenQueued
+		f.streamsBlockedUniQueued || f.streamsBlockedBidiQueued || f.newTokenQueued || f.handshakeDoneQueued
 	f.controlFrameMutex.Unlock()
 
 	if hasControlFrames || f.connIDManager.HasRetireConnectionIDFrame() || f.connIDGenerator.HasNewConnectionIDFrame() {
@@ -217,6 +218,14 @@ func (f *framer) QueueNewToken(token []byte) {
 
 	f.newToken = &wire.NewTokenFrame{Token: token}
 	f.newTokenQueued = true
+}
+
+// QueueHandshakeDone queues a HANDSHAKE_DONE frame.
+func (f *framer) QueueHandshakeDone() {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+
+	f.handshakeDoneQueued = true
 }
 
 // AppendStreamFrames appends STREAM frames, retransmitting lost STREAM data before sending new STREAM data.
@@ -412,6 +421,14 @@ func (f *framer) AppendControlFrames(
 			frames = append(frames, ackhandler.Frame{Frame: f.newToken, Handler: (*framerNewTokenHandler)(f)})
 			length += frameLen
 			f.newTokenQueued = false
+		}
+	}
+	if f.handshakeDoneQueued {
+		frame := &wire.HandshakeDoneFrame{}
+		if frameLen := frame.Length(v); length+frameLen <= maxLen {
+			frames = append(frames, ackhandler.Frame{Frame: frame, Handler: (*framerHandshakeDoneHandler)(f)})
+			length += frameLen
+			f.handshakeDoneQueued = false
 		}
 	}
 	for maxLen-length >= maxRetireConnectionIDFrameSize {
@@ -808,4 +825,17 @@ func (f *framerNewTokenHandler) OnLost(frame wire.Frame) {
 	if frame == f.newToken {
 		f.newTokenQueued = true
 	}
+}
+
+type framerHandshakeDoneHandler framer
+
+var _ ackhandler.FrameHandler = &framerHandshakeDoneHandler{}
+
+func (f *framerHandshakeDoneHandler) OnAcked(wire.Frame) {}
+
+func (f *framerHandshakeDoneHandler) OnLost(wire.Frame) {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+
+	f.handshakeDoneQueued = true
 }
