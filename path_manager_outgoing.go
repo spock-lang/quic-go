@@ -47,6 +47,7 @@ func (p *Path) Probe(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			p.pathManager.CancelProbe(p.id)
 			return context.Cause(ctx)
 		case <-validated:
 			return nil
@@ -152,6 +153,14 @@ func (pm *pathManagerOutgoing) EnqueueProbe(id pathID) {
 	pm.scheduleSending()
 }
 
+func (pm *pathManagerOutgoing) CancelProbe(id pathID) {
+	pm.mx.Lock()
+	pm.pathsToProbe = slices.DeleteFunc(pm.pathsToProbe, func(pID pathID) bool {
+		return pID == id
+	})
+	pm.mx.Unlock()
+}
+
 func (pm *pathManagerOutgoing) RemovePath(id pathID) error {
 	if err := pm.removePathImpl(id); err != nil {
 		return err
@@ -176,6 +185,14 @@ func (pm *pathManagerOutgoing) removePathImpl(id pathID) error {
 }
 
 func (pm *pathManagerOutgoing) SwitchToPath(id pathID) error {
+	if err := pm.switchToPathImpl(id); err != nil {
+		return err
+	}
+	pm.scheduleSending()
+	return nil
+}
+
+func (pm *pathManagerOutgoing) switchToPathImpl(id pathID) error {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
@@ -217,31 +234,35 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 	defer pm.mx.Unlock()
 
 	var p *pathOutgoing
+	var connID protocol.ConnectionID
 	id := invalidPathID
-	for _, pID := range pm.pathsToProbe {
-		var ok bool
-		p, ok = pm.paths[pID]
-		if ok {
-			id = pID
-			break
+	for i := 0; i < len(pm.pathsToProbe); {
+		pID := pm.pathsToProbe[i]
+		cand, ok := pm.paths[pID]
+		if !ok {
+			// if the path doesn't exist in the map, it might have been abandoned
+			pm.pathsToProbe = slices.Delete(pm.pathsToProbe, i, i+1)
+			continue
 		}
-		// if the path doesn't exist in the map, it might have been abandoned
-		pm.pathsToProbe = pm.pathsToProbe[1:]
+		cid, hasCID := pm.getConnID(pID)
+		if !hasCID {
+			// Skip paths awaiting a connection ID so other paths are not head-of-line blocked.
+			i++
+			continue
+		}
+		id = pID
+		p = cand
+		connID = cid
+		pm.pathsToProbe = slices.Delete(pm.pathsToProbe, i, i+1)
+		break
 	}
 	if id == invalidPathID {
-		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
-	}
-
-	connID, ok := pm.getConnID(id)
-	if !ok {
 		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
 	}
 
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	p.pathChallenges = append(p.pathChallenges, b)
-
-	pm.pathsToProbe = pm.pathsToProbe[1:]
 	p.enablePath(id)
 	select {
 	case p.probeSent <- struct{}{}:
